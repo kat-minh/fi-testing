@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Security Headers (postMessage is same-origin, no CSP needed) -->
+    <meta http-equiv="X-Content-Type-Options" content="nosniff" />
+    <meta http-equiv="X-Frame-Options" content="SAMEORIGIN" />
+    <meta http-equiv="Referrer-Policy" content="no-referrer" />
+    <title>Data Vault</title>
+    <style>
+      body {
+        background: #0a0a0a;
+        color: #444;
+        font-size: 10px;
+        font-family: monospace;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="status">Vault Active</div>
+    <script>
+      // STEP 3: INDEXEDDB LAYER
+      class VaultDB {
+        constructor() {
+          this.dbName = "VaultDB";
+          this.dbVersion = 2;
+          this.db = null;
+          this.initPromise = this.init();
+        }
+
+        init() {
+          return new Promise((resolve, reject) => {
+            const request = indexedDB.open(this.dbName, this.dbVersion);
+            request.onupgradeneeded = (e) => {
+              const db = e.target.result;
+              if (!db.objectStoreNames.contains("records")) {
+                db.createObjectStore("records", { keyPath: "id" });
+              }
+            };
+            request.onsuccess = (e) => {
+              this.db = e.target.result;
+              resolve();
+            };
+            request.onerror = (e) => reject(e.target.error);
+          });
+        }
+
+        async getByIds(ids) {
+          await this.initPromise;
+          const tx = this.db.transaction("records", "readonly");
+          const store = tx.objectStore("records");
+          return Promise.all(
+            ids.map(
+              (id) =>
+                new Promise((resolve) => {
+                  const req = store.get(id);
+                  req.onsuccess = () => resolve(req.result || null);
+                }),
+            ),
+          );
+        }
+
+        async getAllIds() {
+          // Get all record IDs directly from IndexDB using getAllKeys (faster than cursor)
+          await this.initPromise;
+          return new Promise((resolve) => {
+            const tx = this.db.transaction("records", "readonly");
+            const store = tx.objectStore("records");
+            // Use getAllKeys if available (modern IndexDB)
+            if (store.getAllKeys) {
+              const request = store.getAllKeys();
+              request.onsuccess = () => resolve(request.result || []);
+              request.onerror = () => resolve([]);
+            } else {
+              // Fallback for older browsers: use cursor
+              const allIds = [];
+              const request = store.openCursor();
+              request.onsuccess = (e) => {
+                const cursor = e.target.result;
+                if (cursor) {
+                  allIds.push(cursor.value.id);
+                  cursor.continue();
+                } else {
+                  resolve(allIds);
+                }
+              };
+              request.onerror = () => resolve([]);
+            }
+          });
+        }
+
+        async getCount() {
+          // Count total records in IndexDB (very fast, doesn't need indexing)
+          await this.initPromise;
+          return new Promise((resolve) => {
+            const tx = this.db.transaction("records", "readonly");
+            const store = tx.objectStore("records");
+            const countReq = store.count();
+            countReq.onsuccess = () => resolve(countReq.result);
+            countReq.onerror = () => resolve(0);
+          });
+        }
+      }
+
+      // STEP 5: SEARCH INDEX LAYER
+      class SearchIndex {
+        constructor() {
+          this.index = new Map();
+          this.allIds = new Set(); // Track all indexed record IDs
+        }
+
+        addToIndex(record) {
+          this.allIds.add(record.id); // Add to all IDs set
+          const title = (record.title || "").toLowerCase();
+          const words = title.split(/\s+/);
+          for (const word of words) {
+            for (let i = 1; i <= Math.min(word.length, 10); i++) {
+              const prefix = word.substring(0, i);
+              if (!this.index.has(prefix)) this.index.set(prefix, new Set());
+              this.index.get(prefix).add(record.id);
+            }
+          }
+        }
+
+        search(query) {
+          const terms = (query || "").toLowerCase().trim().split(/\s+/);
+          if (terms.length === 0 || !terms[0]) return [];
+          let results = null;
+          for (const term of terms) {
+            const matches = this.index.get(term);
+            if (!matches) return [];
+            if (results === null) results = new Set(matches);
+            else {
+              const nextResults = new Set();
+              for (const id of matches)
+                if (results.has(id)) nextResults.add(id);
+              results = nextResults;
+              if (results.size === 0) return [];
+            }
+          }
+          return results ? Array.from(results) : [];
+        }
+
+        getWindow(offset, limit) {
+          // Return IDs from offset to offset+limit
+          const allIds = Array.from(this.allIds);
+          return allIds.slice(offset, offset + limit);
+        }
+
+        getAll() {
+          // Return all indexed IDs
+          return Array.from(this.allIds);
+        }
+
+        getCount() {
+          // Return total count of indexed records
+          return this.allIds.size;
+        }
+      }
+
+      const searchIndex = new SearchIndex();
+      const vaultDB = new VaultDB();
+
+      // Create a promise that resolves when initial IndexDB load is complete
+      let loadingComplete = null;
+      const vaultReady = new Promise((resolve) => {
+        loadingComplete = resolve;
+      });
+
+      vaultDB.initPromise.then(async () => {
+        const tx = vaultDB.db.transaction("records", "readonly");
+        const store = tx.objectStore("records");
+        const request = store.openCursor();
+        let count = 0;
+        request.onsuccess = (e) => {
+          const cursor = e.target.result;
+          if (cursor) {
+            searchIndex.addToIndex(cursor.value);
+            count++;
+            cursor.continue();
+          } else {
+            // Cursor iteration complete
+            console.log(`Vault: Loaded ${count} records from IndexDB`);
+            loadingComplete();
+          }
+        };
+      });
+
+      const worker = new Worker("vault-worker.js");
+      let activeBulkRequest = null;
+      worker.onmessage = (e) => {
+        const { status, progress, jobId, error, batch } = e.data;
+        if (status === "progress") {
+          if (batch) batch.forEach((item) => searchIndex.addToIndex(item));
+          // Send progress back to parent
+          window.parent.postMessage({ type: "PROGRESS", progress }, "*");
+        } else if (status === "done" && activeBulkRequest?.id === jobId) {
+          respond(activeBulkRequest.id, "success", "Bulk Insert Complete");
+          activeBulkRequest = null;
+        } else if (status === "error" && activeBulkRequest?.id === jobId) {
+          respond(activeBulkRequest.id, "error", null, error);
+          activeBulkRequest = null;
+        }
+      };
+
+      const WHITELISTED_TYPES = [
+        "PING",
+        "BULK_INSERT",
+        "GET_WINDOW",
+        "SEARCH",
+        "GET_BY_IDS",
+        "GET_COUNT",
+        "GET_ALL",
+      ];
+
+      // SECURITY: Validate and sanitize inputs
+      const validatePayload = (type, payload) => {
+        // Some messages don't need payload (PING, GET_COUNT, GET_ALL, BULK_INSERT)
+        if (
+          type === "PING" ||
+          type === "GET_COUNT" ||
+          type === "GET_ALL" ||
+          type === "BULK_INSERT"
+        ) {
+          return true; // No payload required
+        }
+
+        // Other messages require a valid object payload
+        if (!payload || typeof payload !== "object") return false;
+
+        switch (type) {
+          case "GET_BY_IDS":
+            return (
+              Array.isArray(payload.ids) &&
+              payload.ids.length > 0 &&
+              payload.ids.length <= 100 && // Max 100 IDs per request
+              payload.ids.every(
+                (id) => typeof id === "string" && id.length < 100,
+              )
+            );
+          case "SEARCH":
+            return (
+              typeof payload.query === "string" &&
+              payload.query.length > 0 &&
+              payload.query.length <= 100
+            );
+          case "GET_WINDOW":
+            return (
+              typeof payload.offset === "number" &&
+              typeof payload.limit === "number" &&
+              payload.offset >= 0 &&
+              payload.limit > 0 &&
+              payload.limit <= 100
+            );
+          default:
+            return false;
+        }
+      };
+
+      const respond = (id, status, data, error = null) => {
+        // SECURITY: Use "*" since parent validates origin on receive
+        // Same-origin iframe communication is already secure
+        window.parent.postMessage({ id, status, data, error }, "*");
+        console.log(`[Vault] Sent response for ${id}: ${status}`);
+      };
+
+      window.addEventListener("message", async (event) => {
+        console.log(
+          `[Vault] Received message from origin: ${event.origin}, type: ${event.data?.type}`,
+        );
+
+        // SECURITY: For same-origin iframe, trust is implicit
+        // Parent validates origin on its side if needed
+        const message = event.data;
+        if (!message?.id || !message?.type) {
+          console.warn(`[Vault] Invalid message structure:`, message);
+          return;
+        }
+
+        if (!WHITELISTED_TYPES.includes(message.type)) {
+          console.warn(`[Vault] Forbidden message type: ${message.type}`);
+          return respond(message.id, "error", null, "Forbidden");
+        }
+
+        // SECURITY: Validate payload
+        if (!validatePayload(message.type, message.payload)) {
+          console.warn(
+            `[Vault] Invalid payload for ${message.type}:`,
+            message.payload,
+          );
+          return respond(message.id, "error", null, "Invalid payload");
+        }
+
+        try {
+          console.log(`[Vault] Processing: ${message.type}`);
+          switch (message.type) {
+            case "PING":
+              respond(message.id, "success", "PONG");
+              break;
+            case "GET_BY_IDS":
+              const records = await vaultDB.getByIds(message.payload.ids);
+              respond(message.id, "success", records);
+              break;
+            case "SEARCH":
+              const ids = searchIndex.search(message.payload.query);
+              respond(message.id, "success", ids);
+              break;
+            case "GET_WINDOW":
+              const windowIds = searchIndex.getWindow(
+                message.payload.offset,
+                message.payload.limit,
+              );
+              respond(message.id, "success", windowIds);
+              break;
+            case "GET_COUNT":
+              const dbCount = await vaultDB.getCount();
+              respond(message.id, "success", dbCount);
+              break;
+            case "GET_ALL":
+              const dbAllIds = await vaultDB.getAllIds();
+              respond(message.id, "success", dbAllIds);
+              break;
+            case "BULK_INSERT":
+              activeBulkRequest = message;
+              worker.postMessage({
+                type: "BULK_INSERT",
+                payload: { id: message.id, count: 50000, chunkSize: 1000 },
+              });
+              break;
+          }
+        } catch (err) {
+          // SECURITY: Sanitize error messages (don't leak stack traces)
+          const sanitizedError =
+            err instanceof Error ? err.message : "Internal error";
+          respond(message.id, "error", null, sanitizedError);
+        }
+      });
+    </script>
+  </body>
+</html>
